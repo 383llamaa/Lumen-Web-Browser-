@@ -1,10 +1,11 @@
 //! tabs.rs: tab model, wry webview construction, hibernation, and private-session wiping.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
@@ -12,6 +13,8 @@ use raw_window_handle::HasWindowHandle;
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
 use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::groups::GroupId;
 
 pub type TabId = u64;
 
@@ -25,6 +28,9 @@ pub enum AppEvent {
     Scroll(TabId, f64, String),
     Shortcut(TabId, String),
     NewWindow(TabId, String),
+    /// A page started a plain http(s) download; the download manager takes it over.
+    DownloadRequest { tab: TabId, url: String, suggested: String },
+    /// The webview is saving this file itself (blob:, data:, or handed back to the browser).
     DownloadStarted { url: String, path: PathBuf },
     DownloadDone { url: String, path: Option<PathBuf>, success: bool },
 }
@@ -33,11 +39,13 @@ pub enum AppEvent {
 pub struct EventSink {
     tx: Sender<AppEvent>,
     ctx: egui::Context,
+    /// URLs the webview should download natively (once) instead of the download manager.
+    pub bypass: Arc<Mutex<HashSet<String>>>,
 }
 
 impl EventSink {
     pub fn new(tx: Sender<AppEvent>, ctx: egui::Context) -> Self {
-        Self { tx, ctx }
+        Self { tx, ctx, bypass: Arc::new(Mutex::new(HashSet::new())) }
     }
     pub fn send(&self, ev: AppEvent) {
         let _ = self.tx.send(ev);
@@ -173,6 +181,7 @@ pub struct Tab {
     pub url: String,
     pub title: String,
     pub pinned: bool,
+    pub group: Option<GroupId>,
     pub loading: bool,
     pub zoom: f64,
     pub scroll_y: f64,
@@ -192,6 +201,7 @@ impl Tab {
             url,
             title: String::new(),
             pinned: false,
+            group: None,
             loading: false,
             zoom: 1.0,
             scroll_y: 0.0,
@@ -262,6 +272,17 @@ impl Tab {
             return true;
         }
         false
+    }
+
+    /// Unload the webview right now (used by "hibernate group"). Private tabs are exempt.
+    pub fn force_hibernate(&mut self) -> bool {
+        if self.is_private() || self.webview.is_none() {
+            return false;
+        }
+        self.pending_scroll = Some(self.scroll_y);
+        self.webview = None;
+        self.loading = false;
+        true
     }
 
     pub fn eval(&self, js: &str) {
@@ -340,6 +361,10 @@ const INIT_JS: &str = r#"
     else if (c && (k === '=' || k === '+')) cmd = 'zoomin';
     else if (c && k === '-') cmd = 'zoomout';
     else if (c && k === '0') cmd = 'zoomreset';
+    else if (c && e.shiftKey && !e.altKey) {
+      if (kl === 'e') cmd = 'vtabs';
+      else if (kl === 'g') cmd = 'newgroup';
+    }
     else if (c && !e.shiftKey && !e.altKey) {
       if (kl === 't') cmd = 'newtab';
       else if (kl === 'w') cmd = 'closetab';
@@ -347,6 +372,8 @@ const INIT_JS: &str = r#"
       else if (kl === 'd') cmd = 'bookmark';
       else if (kl === 'f') cmd = 'find';
       else if (kl === 'r') cmd = 'reload';
+      else if (kl === 'j') cmd = 'downloads';
+      else if (kl === 'h') cmd = 'history';
     }
     if (cmd) { e.preventDefault(); e.stopPropagation(); window.ipc.postMessage('key:' + cmd); }
   }, true);
@@ -371,9 +398,10 @@ fn build_webview(
     let s_win = sink.clone();
     let s_dl = sink.clone();
     let s_done = sink.clone();
+    let bypass = sink.bypass.clone();
     let dl_dir = download_dir.to_path_buf();
 
-    let builder = WebViewBuilder::new_with_web_context(ctx)
+    let builder = WebViewBuilder::with_web_context(ctx)
         .with_bounds(to_rect(bounds))
         .with_initialization_script(INIT_JS)
         .with_incognito(private)
@@ -405,6 +433,9 @@ fn build_webview(
             false
         })
         // Private tabs refuse downloads: saving a file would leave a disk trace.
+        // Plain http(s) downloads are cancelled here and re-done by the download manager
+        // (progress, pause/resume, retry). Everything else, or a URL the user sent back to
+        // the browser (sign-in required), is saved by the webview itself.
         .with_download_started_handler(move |url: String, path: &mut PathBuf| {
             if private {
                 return false;
@@ -413,6 +444,15 @@ fn build_webview(
                 .file_name()
                 .map(|n| n.to_os_string())
                 .unwrap_or_else(|| "download".into());
+            let forced_native = bypass.lock().unwrap_or_else(|e| e.into_inner()).remove(&url);
+            if !forced_native && (url.starts_with("http://") || url.starts_with("https://")) {
+                s_dl.send(AppEvent::DownloadRequest {
+                    tab: id,
+                    url,
+                    suggested: name.to_string_lossy().into_owned(),
+                });
+                return false;
+            }
             *path = dl_dir.join(name);
             s_dl.send(AppEvent::DownloadStarted { url, path: path.clone() });
             true

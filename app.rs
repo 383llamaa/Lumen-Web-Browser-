@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -11,6 +12,8 @@ use wry::WebContext;
 use zeroize::Zeroize;
 
 use crate::bookmarks::Bookmarks;
+use crate::downloads::{DownloadManager, Notice};
+use crate::groups::{self, Group, GroupId, PALETTE};
 use crate::history::{app_dir, save_json, load_json, History};
 use crate::tabs::{self, is_navigable, AppEvent, EventSink, Resolved, Tab};
 use crate::ui::{self, Action, Panel, UiState};
@@ -54,25 +57,36 @@ pub struct Settings {
     pub hibernate_secs: u64,
     pub search_engine: SearchEngine,
     pub show_bookmarks_bar: bool,
+    pub vertical_tabs: bool,
+    /// Empty = the system downloads folder.
+    pub download_dir: String,
+    pub max_downloads: usize,
+    /// Shared bandwidth cap across running downloads, KB/s. 0 = unlimited.
+    pub speed_limit_kbps: u64,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { hibernate_secs: 300, search_engine: SearchEngine::DuckDuckGo, show_bookmarks_bar: true }
+        Self {
+            hibernate_secs: 300,
+            search_engine: SearchEngine::DuckDuckGo,
+            show_bookmarks_bar: true,
+            vertical_tabs: false,
+            download_dir: String::new(),
+            max_downloads: 3,
+            speed_limit_kbps: 0,
+        }
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum DlState {
-    InProgress,
-    Done,
-    Failed,
-}
-
-pub struct Download {
-    pub url: String,
-    pub path: PathBuf,
-    pub state: DlState,
+fn resolve_download_dir(settings: &Settings) -> PathBuf {
+    let dir = if settings.download_dir.trim().is_empty() {
+        dirs::download_dir().unwrap_or_else(|| app_dir().join("downloads"))
+    } else {
+        PathBuf::from(settings.download_dir.trim())
+    };
+    let _ = fs::create_dir_all(&dir);
+    dir
 }
 
 // ───────────────────────── app ─────────────────────────
@@ -80,6 +94,8 @@ pub struct Download {
 pub struct BrowserApp {
     // Declaration order = drop order: tabs (webviews) must die before shared_ctx.
     tabs: Vec<Tab>,
+    groups: Vec<Group>,
+    next_group: GroupId,
     active: usize,
     next_id: u64,
     rx: Receiver<AppEvent>,
@@ -88,8 +104,8 @@ pub struct BrowserApp {
     bookmarks: Bookmarks,
     settings: Settings,
     ui: UiState,
-    downloads: Vec<Download>,
-    download_dir: PathBuf,
+    downloads: DownloadManager,
+    download_dir: PathBuf, // used by webview-native downloads (blob:/data:)
     content_rect: egui::Rect,
     applied_rect: Option<egui::Rect>,
     webview_visible: bool,
@@ -129,21 +145,26 @@ impl BrowserApp {
         let dir = app_dir();
         let webdata = dir.join("webdata");
         let _ = fs::create_dir_all(&webdata);
-        let download_dir = dirs::download_dir().unwrap_or_else(|| dir.join("downloads"));
-        let _ = fs::create_dir_all(&download_dir);
+        let settings: Settings = load_json("settings.json");
+        let download_dir = resolve_download_dir(&settings);
+        let wake_ctx = cc.egui_ctx.clone();
+        let mut downloads = DownloadManager::new(download_dir.clone(), Arc::new(move || wake_ctx.request_repaint()));
+        downloads.configure(download_dir.clone(), settings.max_downloads, settings.speed_limit_kbps);
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
 
         Self {
             tabs: Vec::new(),
+            groups: Vec::new(),
+            next_group: 1,
             active: 0,
             next_id: 1,
             rx,
             sink,
             history: History::load(),
             bookmarks: Bookmarks::load(),
-            settings: load_json("settings.json"),
+            settings,
             ui: UiState::default(),
-            downloads: Vec::new(),
+            downloads,
             download_dir,
             content_rect: egui::Rect::from_min_size(egui::pos2(0.0, 110.0), egui::vec2(800.0, 500.0)),
             applied_rect: None,
@@ -157,11 +178,17 @@ impl BrowserApp {
     // ───────── tab management ─────────
 
     fn add_tab(&mut self, frame: &eframe::Frame, url: String, private: bool, at: Option<usize>) {
+        self.add_tab_in(frame, url, private, at, None);
+    }
+
+    fn add_tab_in(&mut self, frame: &eframe::Frame, url: String, private: bool, at: Option<usize>, group: Option<GroupId>) {
         let id = self.next_id;
         self.next_id += 1;
         let blank = url.is_empty();
         let idx = at.unwrap_or(self.tabs.len()).min(self.tabs.len());
-        self.tabs.insert(idx, Tab::new(id, url, private));
+        let mut tab = Tab::new(id, url, private);
+        tab.group = group;
+        self.tabs.insert(idx, tab);
         self.switch_to(frame, idx);
         if blank {
             self.ui.focus_address = true;
@@ -209,6 +236,7 @@ impl BrowserApp {
         let was_active = idx == self.active;
         let closed = self.tabs.remove(idx);
         drop(closed); // Tab::drop → webview, ephemeral context dir, zeroized session
+        self.gc_groups();
         if was_private {
             self.scrub_private_ui(ctx);
             self.ui.toast("Private tab closed: session wiped");
@@ -235,6 +263,33 @@ impl BrowserApp {
             d.remove::<egui::text_edit::TextEditState>(egui::Id::new("omnibox"));
             d.remove::<egui::text_edit::TextEditState>(egui::Id::new("findbox"));
         });
+    }
+
+    /// Drop groups that no longer have any tab.
+    fn gc_groups(&mut self) {
+        let tabs = &self.tabs;
+        self.groups.retain(|g| tabs.iter().any(|t| t.group == Some(g.id)));
+    }
+
+    /// Keep pinned tabs first and group members contiguous, without losing the active tab.
+    fn regroup(&mut self) {
+        let active_id = self.tabs.get(self.active).map(|t| t.id);
+        groups::normalize(&mut self.tabs, |t| t.pinned, |t| t.group);
+        if let Some(id) = active_id {
+            if let Some(p) = self.tabs.iter().position(|t| t.id == id) {
+                self.active = p;
+            }
+        }
+        self.gc_groups();
+    }
+
+    fn apply_download_settings(&mut self) {
+        self.download_dir = resolve_download_dir(&self.settings);
+        self.downloads.configure(
+            self.download_dir.clone(),
+            self.settings.max_downloads,
+            self.settings.speed_limit_kbps,
+        );
     }
 
     fn hibernate_idle(&mut self) {
@@ -337,31 +392,37 @@ impl BrowserApp {
                             "zoomout" => actions.push(Action::ZoomOut),
                             "zoomreset" => actions.push(Action::ZoomReset),
                             "private" => actions.push(Action::NewPrivateTab),
+                            "vtabs" => actions.push(Action::ToggleVerticalTabs),
+                            "newgroup" => actions.push(Action::NewGroup(self.active)),
+                            "downloads" => actions.push(Action::TogglePanel(Panel::Downloads)),
+                            "history" => actions.push(Action::TogglePanel(Panel::History)),
                             _ => {}
                         }
                     }
                 }
                 AppEvent::NewWindow(id, url) => {
                     let private = self.tabs.iter().find(|t| t.id == id).map_or(false, |t| t.is_private());
-                    actions.push(Action::NewTabUrl(url, private));
+                    actions.push(Action::OpenLink { url, private, opener: id });
+                }
+                AppEvent::DownloadRequest { tab, url, suggested } => {
+                    let referrer = self
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tab)
+                        .filter(|t| is_navigable(&t.url))
+                        .map(|t| t.url.clone())
+                        .unwrap_or_default();
+                    self.ui.toast(format!("Downloading {}", tabs::truncate(&suggested, 40)));
+                    self.downloads.add(url, referrer, suggested, Some(tab));
                 }
                 AppEvent::DownloadStarted { url, path } => {
                     self.ui.toast("Download started");
-                    self.downloads.push(Download { url, path, state: DlState::InProgress });
+                    self.downloads.add_native(url, path);
                 }
                 AppEvent::DownloadDone { url, path, success } => {
-                    if let Some(d) = self
-                        .downloads
-                        .iter_mut()
-                        .rev()
-                        .find(|d| d.url == url && d.state == DlState::InProgress)
-                    {
-                        d.state = if success { DlState::Done } else { DlState::Failed };
-                        if let Some(p) = path {
-                            d.path = p;
-                        }
+                    if let Some(n) = self.downloads.finish_native(&url, path, success) {
+                        self.notify(n);
                     }
-                    self.ui.toast(if success { "Download complete" } else { "Download failed" });
                 }
             }
         }
@@ -375,6 +436,13 @@ impl BrowserApp {
         let mut a = Vec::new();
         let find_open = self.ui.find_open;
         ctx.input_mut(|i| {
+            // Shift-modified shortcuts first so the plain variants below can't swallow them.
+            if i.consume_key(M { shift: true, ..M::COMMAND }, Key::E) {
+                a.push(Action::ToggleVerticalTabs);
+            }
+            if i.consume_key(M { shift: true, ..M::COMMAND }, Key::G) {
+                a.push(Action::NewGroup(self.active));
+            }
             if i.consume_key(M::SHIFT, Key::F1) {
                 a.push(Action::NewPrivateTab);
             }
@@ -429,6 +497,15 @@ impl BrowserApp {
         a
     }
 
+    fn notify(&mut self, n: Notice) {
+        match n {
+            Notice::Completed(name) => self.ui.toast(format!("Downloaded {}", tabs::truncate(&name, 40))),
+            Notice::Failed(name, why) => {
+                self.ui.toast(format!("Download failed: {} ({})", tabs::truncate(&name, 30), why))
+            }
+        }
+    }
+
     // ───────── action dispatch ─────────
 
     fn apply(&mut self, ctx: &egui::Context, frame: &eframe::Frame, action: Action) {
@@ -436,6 +513,12 @@ impl BrowserApp {
             Action::NewTab => self.add_tab(frame, String::new(), false, None),
             Action::NewPrivateTab => self.add_tab(frame, String::new(), true, None),
             Action::NewTabUrl(url, private) => self.add_tab(frame, url, private, None),
+            Action::OpenLink { url, private, opener } => {
+                // Next to the opener, in the opener's group (if any).
+                let from = self.tabs.iter().position(|t| t.id == opener);
+                let group = from.and_then(|i| self.tabs[i].group);
+                self.add_tab_in(frame, url, private, from.map(|i| i + 1), group);
+            }
             Action::CloseTab(i) => self.close_tab(frame, ctx, i),
             Action::CloseOthers(keep) => {
                 let keep_id = self.tabs.get(keep).map(|t| t.id);
@@ -474,16 +557,93 @@ impl BrowserApp {
                 }
             }
             Action::TogglePin(i) => {
-                let active_id = self.tabs.get(self.active).map(|t| t.id);
                 if let Some(t) = self.tabs.get_mut(i) {
                     t.pinned = !t.pinned;
-                }
-                self.tabs.sort_by_key(|t| !t.pinned); // stable: pinned tabs go left
-                if let Some(id) = active_id {
-                    if let Some(p) = self.tabs.iter().position(|t| t.id == id) {
-                        self.active = p;
+                    if t.pinned {
+                        t.group = None; // pinned tabs live outside groups
                     }
                 }
+                self.regroup(); // pinned tabs go first
+            }
+            Action::NewGroup(i) => {
+                if self.tabs.get(i).map_or(false, |t| !t.pinned) {
+                    let id = self.next_group;
+                    self.next_group += 1;
+                    self.groups.push(Group {
+                        id,
+                        name: String::new(),
+                        color: (id as usize - 1) % PALETTE.len(),
+                        collapsed: false,
+                    });
+                    self.tabs[i].group = Some(id);
+                    self.regroup();
+                    self.ui.rename_group = Some((id, String::new()));
+                    self.ui.focus_rename = true;
+                } else {
+                    self.ui.toast("Pinned tabs can't be grouped");
+                }
+            }
+            Action::AddToGroup(i, gid) => {
+                if self.groups.iter().any(|g| g.id == gid) {
+                    if let Some(t) = self.tabs.get_mut(i).filter(|t| !t.pinned) {
+                        t.group = Some(gid);
+                        self.regroup();
+                    }
+                }
+            }
+            Action::RemoveFromGroup(i) => {
+                if let Some(t) = self.tabs.get_mut(i) {
+                    t.group = None;
+                    self.regroup();
+                }
+            }
+            Action::ToggleGroup(gid) => {
+                if let Some(g) = self.groups.iter_mut().find(|g| g.id == gid) {
+                    g.collapsed = !g.collapsed;
+                }
+            }
+            Action::RenameGroup(gid, name) => {
+                if let Some(g) = self.groups.iter_mut().find(|g| g.id == gid) {
+                    g.name = name.trim().to_string();
+                }
+            }
+            Action::SetGroupColor(gid, c) => {
+                if let Some(g) = self.groups.iter_mut().find(|g| g.id == gid) {
+                    g.color = c % PALETTE.len();
+                }
+            }
+            Action::Ungroup(gid) => {
+                for t in self.tabs.iter_mut().filter(|t| t.group == Some(gid)) {
+                    t.group = None;
+                }
+                self.gc_groups();
+            }
+            Action::CloseGroup(gid) => {
+                let ids: Vec<u64> = self.tabs.iter().filter(|t| t.group == Some(gid)).map(|t| t.id).collect();
+                for id in ids {
+                    if let Some(p) = self.tabs.iter().position(|t| t.id == id) {
+                        self.close_tab(frame, ctx, p);
+                    }
+                }
+            }
+            Action::NewTabInGroup(gid) => {
+                if let Some(last) = self.tabs.iter().rposition(|t| t.group == Some(gid)) {
+                    self.add_tab_in(frame, String::new(), false, Some(last + 1), Some(gid));
+                }
+            }
+            Action::HibernateGroup(gid) => {
+                let active = self.active;
+                let mut n = 0;
+                for (i, t) in self.tabs.iter_mut().enumerate() {
+                    if i != active && t.group == Some(gid) && t.force_hibernate() {
+                        n += 1;
+                    }
+                }
+                self.ui.toast(format!("Hibernated {n} tab{}", if n == 1 { "" } else { "s" }));
+            }
+            Action::ToggleVerticalTabs => {
+                self.settings.vertical_tabs = !self.settings.vertical_tabs;
+                save_json("settings.json", &self.settings);
             }
             Action::Duplicate(i) => {
                 if let Some(t) = self.tabs.get(i) {
@@ -548,7 +708,30 @@ impl BrowserApp {
             }
             Action::ClearHistory => self.history.clear(),
             Action::DeleteHistory(url) => self.history.remove_url(&url),
-            Action::ClearDownloads => self.downloads.retain(|d| d.state == DlState::InProgress),
+            Action::ClearDownloads => self.downloads.clear_finished(),
+            Action::DlPause(id) => self.downloads.pause(id),
+            Action::DlResume(id) => self.downloads.resume(id),
+            Action::DlCancel(id) => self.downloads.cancel(id),
+            Action::DlRetry(id) => self.downloads.retry(id),
+            Action::DlRemove(id, delete_file) => self.downloads.remove(id, delete_file),
+            Action::DlPauseAll => self.downloads.pause_all(),
+            Action::DlResumeAll => self.downloads.resume_all(),
+            Action::DlViaBrowser(id) => {
+                let info = self.downloads.items.iter().find(|d| d.id == id).map(|d| (d.url.clone(), d.source_tab));
+                if let Some((url, tab)) = info {
+                    self.downloads.remove(id, false);
+                    self.sink.bypass.lock().unwrap_or_else(|e| e.into_inner()).insert(url.clone());
+                    let live = tab.and_then(|id| self.tabs.iter().find(|t| t.id == id && t.webview.is_some()));
+                    match live {
+                        Some(t) => {
+                            let lit = serde_json::to_string(&url).unwrap_or_else(|_| "\"\"".into());
+                            t.eval(&format!("location.assign({lit});"));
+                        }
+                        None => self.add_tab(frame, url, false, None),
+                    }
+                    self.ui.toast("Handing the download to the browser");
+                }
+            }
             Action::OpenPath(p) => open_path(&p),
             Action::FocusAddress => self.ui.focus_address = true,
             Action::ToggleFind => {
@@ -558,7 +741,10 @@ impl BrowserApp {
             Action::TogglePanel(p) => {
                 self.ui.panel = if self.ui.panel == Some(p) { None } else { Some(p) };
             }
-            Action::SettingsChanged => save_json("settings.json", &self.settings),
+            Action::SettingsChanged => {
+                save_json("settings.json", &self.settings);
+                self.apply_download_settings();
+            }
         }
     }
 
@@ -601,6 +787,8 @@ impl BrowserApp {
         self.history.save_if_dirty();
         self.bookmarks.save();
         save_json("settings.json", &self.settings);
+        self.downloads.pause_all(); // unfinished transfers come back as resumable pauses
+        self.downloads.save();
     }
 }
 
@@ -609,6 +797,10 @@ impl eframe::App for BrowserApp {
         pump_gtk();
 
         let mut actions = self.drain_events();
+        for n in self.downloads.poll() {
+            self.notify(n);
+        }
+        self.downloads.save();
         actions.extend(self.keyboard(ctx));
         self.apply_theme(ctx);
 
@@ -619,6 +811,7 @@ impl eframe::App for BrowserApp {
             self.active,
             &self.bookmarks,
             &self.history,
+            &self.groups,
             &self.downloads,
             &mut self.settings,
             &mut actions,

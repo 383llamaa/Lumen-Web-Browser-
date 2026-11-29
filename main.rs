@@ -5,6 +5,8 @@
 
 mod app;
 mod bookmarks;
+mod downloads;
+mod groups;
 mod history;
 mod tabs;
 mod ui;

@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "Lightweight, memory-optimized browser: egui/wgpu chrome + wry webviews"
 
+[[bin]]
+name = "lumen"
+path = "main.rs"
+
 [dependencies]
 # egui + winit + wgpu (eframe bundles winit 0.30 and the wgpu renderer).
 # Wayland is intentionally left out: wry child webviews need X11 on Linux.
@@ -15,6 +19,7 @@ serde_json = "1"
 url = "2"
 dirs = "5"
 zeroize = { version = "1", features = ["derive"] }
+ureq = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
